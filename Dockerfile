@@ -30,6 +30,10 @@ COPY server/ ./server/
 # Copy built frontend from builder stage
 COPY --from=builder /app/client/dist ./client/dist
 
+# Ensure non-root user owns runtime directories and drop root privileges
+RUN mkdir -p /app/server/data /app/server/uploads && chown -R node:node /app
+USER node
+
 # Expose port (default 5000 or $PORT on Render/Cloud Run)
 EXPOSE 5000
 

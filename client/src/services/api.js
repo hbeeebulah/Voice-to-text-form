@@ -433,16 +433,32 @@ export async function setServerApiKey(apiKey) {
   return data;
 }
 
+export async function downloadFormExport(formId, format = 'csv', formTitle = 'form') {
+  const safeFormat = format === 'json' ? 'json' : 'csv';
+  const res = await fetch(`${API_BASE}/forms/${encodeURIComponent(formId)}/export/${safeFormat}`, {
+    headers: { ...getAuthHeaders() }
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to export ${safeFormat.toUpperCase()}`);
+  }
+  const blob = await res.blob();
+  const safeName = (formTitle || 'form').replace(/[^a-z0-9_-]/gi, '_').toLowerCase();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `${safeName}_responses.${safeFormat}`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export function getExportCsvUrl(formId) {
-  const token = getAuthToken();
-  const tokenParam = token ? `?token=${encodeURIComponent(token)}` : '';
-  return `${API_BASE}/forms/${formId}/export/csv${tokenParam}`;
+  return `${API_BASE}/forms/${encodeURIComponent(formId)}/export/csv`;
 }
 
 export function getExportJsonUrl(formId) {
-  const token = getAuthToken();
-  const tokenParam = token ? `?token=${encodeURIComponent(token)}` : '';
-  return `${API_BASE}/forms/${formId}/export/json${tokenParam}`;
+  return `${API_BASE}/forms/${encodeURIComponent(formId)}/export/json`;
 }
 
 // Upload document attachment
@@ -473,9 +489,9 @@ export function getAssetUrl(url) {
   return `${apiBase}${url.startsWith('/') ? url : '/' + url}`;
 }
 
-// Admin / Owner Analytics
+// Admin / Owner Analytics (header-only auth, never pass secrets in query strings)
 export async function verifyAdminKey(key) {
-  const res = await fetch(`${API_BASE}/admin/verify-key?key=${encodeURIComponent(key || '')}`, {
+  const res = await fetch(`${API_BASE}/admin/verify-key`, {
     headers: { 'x-admin-key': key || '', ...getAuthHeaders() }
   });
   return res.ok;
@@ -487,7 +503,7 @@ export async function fetchAdminAnalytics(key) {
     'x-admin-key': key || '',
     ...getAuthHeaders()
   };
-  const res = await fetch(`${API_BASE}/admin/analytics?key=${encodeURIComponent(key || '')}`, {
+  const res = await fetch(`${API_BASE}/admin/analytics`, {
     headers
   });
   const data = await res.json();

@@ -20,18 +20,17 @@ import {
 } from 'lucide-react';
 import { fetchAdminAnalytics } from '../../services/api';
 
-const DEFAULT_KEY = 'vox-owner-secret-2026';
+function sanitizeCsvCell(val) {
+  let str = String(val ?? '');
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  return `"${str.replace(/"/g, '""')}"`;
+}
 
 export default function AdminAnalytics({ onBackToDashboard }) {
   const [adminKey, setAdminKey] = useState(() => {
-    const hash = window.location.hash || '';
-    const hashParamMatch = hash.match(/[?&]key=([^&]+)/);
-    if (hashParamMatch) return decodeURIComponent(hashParamMatch[1]);
-
-    const urlParams = new URLSearchParams(window.location.search);
-    if (urlParams.get('key')) return urlParams.get('key');
-
-    return localStorage.getItem('vox_admin_secret_key') || '';
+    return sessionStorage.getItem('vox_admin_secret_key') || '';
   });
 
   const [inputKey, setInputKey] = useState('');
@@ -59,7 +58,7 @@ export default function AdminAnalytics({ onBackToDashboard }) {
       setData(result);
       setIsUnlocked(true);
       setAdminKey(keyToUse);
-      localStorage.setItem('vox_admin_secret_key', keyToUse);
+      sessionStorage.setItem('vox_admin_secret_key', keyToUse);
     } catch (err) {
       console.error('Failed to load admin analytics:', err);
       setError(err.message || 'Invalid admin key. Please verify your credentials.');
@@ -75,22 +74,18 @@ export default function AdminAnalytics({ onBackToDashboard }) {
     loadData(inputKey.trim());
   };
 
-  const handleQuickUnlockDefault = () => {
-    setInputKey(DEFAULT_KEY);
-    loadData(DEFAULT_KEY);
-  };
-
   const handleLock = () => {
     setIsUnlocked(false);
     setAdminKey('');
     setData(null);
+    sessionStorage.removeItem('vox_admin_secret_key');
     localStorage.removeItem('vox_admin_secret_key');
   };
 
   const copySecretLink = () => {
     const origin = window.location.origin;
     const path = window.location.pathname;
-    const directUrl = `${origin}${path}#admin-analytics?key=${encodeURIComponent(adminKey || DEFAULT_KEY)}`;
+    const directUrl = `${origin}${path}#admin-analytics`;
     navigator.clipboard.writeText(directUrl);
     setCopiedLink(true);
     setTimeout(() => setCopiedLink(false), 2500);
@@ -104,9 +99,9 @@ export default function AdminAnalytics({ onBackToDashboard }) {
 
     data.users.forEach(u => {
       rows.push([
-        `"${(u.name || '').replace(/"/g, '""')}"`,
-        `"${(u.email || '').replace(/"/g, '""')}"`,
-        `"${new Date(u.createdAt).toLocaleDateString()}"`,
+        sanitizeCsvCell(u.name || ''),
+        sanitizeCsvCell(u.email || ''),
+        sanitizeCsvCell(new Date(u.createdAt).toLocaleDateString()),
         u.formsCount,
         u.voiceResponsesReceived,
         `${u.voiceAdoptionRate}%`
@@ -188,16 +183,6 @@ export default function AdminAnalytics({ onBackToDashboard }) {
               )}
               <span>{loading ? 'Authenticating...' : 'Unlock Private Dashboard'}</span>
             </button>
-
-            <div className="pt-2 text-center">
-              <button
-                type="button"
-                onClick={handleQuickUnlockDefault}
-                className="text-[11px] text-slate-400 hover:text-indigo-400 underline transition-colors cursor-pointer"
-              >
-                Use default owner access key
-              </button>
-            </div>
           </form>
 
           <div className="pt-3 border-t border-slate-700/60 flex items-center justify-between text-xs text-slate-500">

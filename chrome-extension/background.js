@@ -28,9 +28,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 async function handleTranscribeRequest(payload) {
-  const settings = await chrome.storage.sync.get(['voxformServerUrl', 'voxformApiKey', 'voxformCount']);
-  const serverUrl = (settings.voxformServerUrl || DEFAULT_SERVER_URL).trim().replace(/\/$/, '');
-  const apiKey = settings.voxformApiKey || '';
+  const [syncSettings, localSettings] = await Promise.all([
+    chrome.storage.sync.get(['voxformServerUrl', 'voxformCount']),
+    chrome.storage.local.get(['voxformApiKey'])
+  ]);
+  const serverUrl = (syncSettings.voxformServerUrl || DEFAULT_SERVER_URL).trim().replace(/\/$/, '');
+
+  // Enforce HTTPS for all non-localhost server URLs
+  let parsedServer;
+  try {
+    parsedServer = new URL(serverUrl);
+  } catch {
+    throw new Error('Invalid VoxForm server URL configured.');
+  }
+  const isLocalhost = parsedServer.hostname === 'localhost' || parsedServer.hostname === '127.0.0.1';
+  if (parsedServer.protocol !== 'https:' && !isLocalhost) {
+    throw new Error('Security Error: VoxForm server URL must use HTTPS.');
+  }
+
+  const apiKey = localSettings.voxformApiKey || '';
 
   const headers = {
     'Content-Type': 'application/json'
@@ -49,8 +65,7 @@ async function handleTranscribeRequest(payload) {
       questionDescription: payload.questionDescription || '',
       fieldType: payload.fieldType || 'paragraph',
       existingText: payload.existingText || '',
-      recognizedText: payload.recognizedText || '',
-      apiKey
+      recognizedText: payload.recognizedText || ''
     })
   });
 
@@ -60,7 +75,7 @@ async function handleTranscribeRequest(payload) {
   }
 
   // Increment dictation counter
-  const nextCount = (Number(settings.voxformCount) || 0) + 1;
+  const nextCount = (Number(syncSettings.voxformCount) || 0) + 1;
   await chrome.storage.sync.set({ voxformCount: nextCount });
 
   return data;

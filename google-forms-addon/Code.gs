@@ -39,10 +39,12 @@ function getAddonState() {
   const autoSyncEnabled = props.getProperty('VOXFORM_AUTO_SYNC') === 'true';
 
   let stats = null;
+  const addonSecret = props.getProperty('VOXFORM_ADDON_SECRET') || '';
   if (voxFormId && serverUrl) {
     try {
       const res = UrlFetchApp.fetch(`${serverUrl}/api/forms/${encodeURIComponent(voxFormId)}/google-addon/status`, {
         method: 'get',
+        headers: addonSecret ? { 'x-addon-secret': addonSecret } : {},
         muteHttpExceptions: true
       });
       if (res.getResponseCode() === 200) {
@@ -190,9 +192,11 @@ function activateVoiceToText(customServerUrl) {
     questions
   };
 
+  const existingSecret = props.getProperty('VOXFORM_ADDON_SECRET') || '';
   const response = UrlFetchApp.fetch(`${serverUrl}/api/forms/google-addon/sync`, {
     method: 'post',
     contentType: 'application/json',
+    headers: existingSecret ? { 'x-addon-secret': existingSecret } : {},
     payload: JSON.stringify(payload),
     muteHttpExceptions: true
   });
@@ -211,6 +215,9 @@ function activateVoiceToText(customServerUrl) {
   props.setProperty('VOXFORM_ID', voxFormId);
   props.setProperty('VOXFORM_RESPONDER_URL', fullResponderUrl);
   props.setProperty('VOXFORM_SHORT_URL', fullShortUrl);
+  if (data.addonSyncSecret) {
+    props.setProperty('VOXFORM_ADDON_SECRET', data.addonSyncSecret);
+  }
 
   return getAddonState();
 }
@@ -222,6 +229,7 @@ function syncResponsesToGoogleForm() {
   const props = PropertiesService.getDocumentProperties();
   const serverUrl = (props.getProperty('VOXFORM_SERVER_URL') || DEFAULT_VOXFORM_SERVER).replace(/\/$/, '');
   const voxFormId = props.getProperty('VOXFORM_ID');
+  const addonSecret = props.getProperty('VOXFORM_ADDON_SECRET') || '';
 
   if (!voxFormId) {
     return { syncedCount: 0, message: 'Form is not activated yet.' };
@@ -229,7 +237,11 @@ function syncResponsesToGoogleForm() {
 
   const res = UrlFetchApp.fetch(
     `${serverUrl}/api/forms/${encodeURIComponent(voxFormId)}/google-addon/unsynced-responses`,
-    { method: 'get', muteHttpExceptions: true }
+    {
+      method: 'get',
+      headers: addonSecret ? { 'x-addon-secret': addonSecret } : {},
+      muteHttpExceptions: true
+    }
   );
 
   if (res.getResponseCode() !== 200) {
@@ -310,6 +322,7 @@ function syncResponsesToGoogleForm() {
     UrlFetchApp.fetch(`${serverUrl}/api/forms/${encodeURIComponent(voxFormId)}/google-addon/mark-synced`, {
       method: 'post',
       contentType: 'application/json',
+      headers: addonSecret ? { 'x-addon-secret': addonSecret } : {},
       payload: JSON.stringify({ responseIds: syncedIds }),
       muteHttpExceptions: true
     });

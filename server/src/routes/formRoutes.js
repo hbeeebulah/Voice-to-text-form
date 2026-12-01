@@ -2,65 +2,134 @@ const express = require('express');
 const router = express.Router();
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 const multer = require('multer');
 const db = require('../db');
 const { v4: uuidv4 } = require('uuid');
 const { authenticate, optionalAuth, requireFormAccess } = require('../middleware/auth');
+const { timingSafeEqualStr } = require('../middleware/security');
 const googleFormsIntegrationService = require('../services/googleFormsIntegrationService');
 
-// Multer storage for document attachments
+// Helper: strip internal secrets from form objects before sending to clients
+function sanitizeFormForClient(form) {
+  if (!form || typeof form !== 'object') return form;
+  if (form.googleFormConfig && form.googleFormConfig.addonSyncSecret) {
+    const { addonSyncSecret, ...safeConfig } = form.googleFormConfig;
+    return { ...form, googleFormConfig: safeConfig };
+  }
+  return form;
+}
+
+// Helper: verify either valid per-form Add-on secret OR authenticated owner/collaborator
+function requireAddonOrFormAccess(requiredRole = 'viewer') {
+  return async (req, res, next) => {
+    try {
+      const form = await db.getFormById(req.params.id);
+      if (!form) {
+        return res.status(404).json({ error: 'Form not found.' });
+      }
+      req.form = form;
+
+      // Option 1: Per-form Add-on sync secret header
+      const expectedSecret = form.googleFormConfig?.addonSyncSecret || '';
+      const providedSecret = typeof req.headers['x-addon-secret'] === 'string'
+        ? req.headers['x-addon-secret'].trim()
+        : '';
+      if (expectedSecret && providedSecret && timingSafeEqualStr(providedSecret, expectedSecret)) {
+        req.userFormRole = 'owner';
+        return next();
+      }
+
+      // Option 2: Authenticated user with sufficient form permission
+      return requireFormAccess(requiredRole)(req, res, next);
+    } catch (err) {
+      console.error('[Addon Auth] Error:', err);
+      return res.status(500).json({ error: 'Failed to verify form access.' });
+    }
+  };
+}
+
+// Multer storage for document attachments with strict allowlist (prevents Stored XSS via .html/.svg/.js)
 const uploadsDir = path.join(__dirname, '../../uploads');
 if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
+
+const ALLOWED_UPLOAD_EXTENSIONS = new Set([
+  '.pdf', '.png', '.jpg', '.jpeg', '.webp', '.gif',
+  '.doc', '.docx', '.xls', '.xlsx', '.csv', '.txt',
+  '.mp3', '.wav', '.m4a', '.webm', '.ogg'
+]);
+
+const ALLOWED_UPLOAD_MIMES = new Set([
+  'application/pdf',
+  'image/png', 'image/jpeg', 'image/webp', 'image/gif',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'text/csv', 'text/plain',
+  'audio/mpeg', 'audio/wav', 'audio/x-wav', 'audio/mp4', 'audio/m4a', 'audio/webm', 'audio/ogg'
+]);
 
 const storage = multer.diskStorage({
   destination: function (req, file, cb) {
     cb(null, uploadsDir);
   },
   filename: function (req, file, cb) {
-    const ext = path.extname(file.originalname);
-    const safeBase = path.basename(file.originalname, ext).replace(/[^a-zA-Z0-9_-]/g, '_');
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-    cb(null, `${uniqueSuffix}-${safeBase}${ext}`);
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    const safeExt = ALLOWED_UPLOAD_EXTENSIONS.has(ext) ? ext : '';
+    const safeBase = path.basename(file.originalname || 'file', ext)
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+      .slice(0, 60);
+    const uniqueSuffix = Date.now() + '-' + crypto.randomBytes(6).toString('hex');
+    cb(null, `${uniqueSuffix}-${safeBase}${safeExt}`);
   }
 });
 
 const upload = multer({
   storage,
-  limits: { fileSize: 25 * 1024 * 1024 } // 25 MB max limit
-});
-
-// POST /api/forms/upload - Upload an attached document/file
-router.post('/upload', upload.single('file'), (req, res) => {
-  try {
-    if (!req.file) {
-      return res.status(400).json({ error: 'No file provided for upload.' });
+  limits: { fileSize: 15 * 1024 * 1024 }, // 15 MB max limit
+  fileFilter: function (req, file, cb) {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    const mime = (file.mimetype || '').toLowerCase();
+    if (!ALLOWED_UPLOAD_EXTENSIONS.has(ext) || !ALLOWED_UPLOAD_MIMES.has(mime)) {
+      return cb(new Error('Unsupported or unsafe file type. Allowed: PDF, images (PNG/JPG/WebP/GIF), Office docs, CSV, TXT, and audio.'));
     }
-    const fileUrl = `/uploads/${req.file.filename}`;
-    res.json({
-      success: true,
-      fileName: req.file.originalname,
-      fileSize: req.file.size,
-      fileType: req.file.mimetype,
-      fileUrl,
-      storedName: req.file.filename
-    });
-  } catch (err) {
-    console.error('[Upload] Error:', err);
-    res.status(500).json({ error: 'File upload failed.' });
+    cb(null, true);
   }
 });
 
-// GET /api/forms - List forms (optionally filtered by creatorId)
-router.get('/', optionalAuth, async (req, res) => {
-  try {
-    let creatorFilter = {};
-    if (req.user && req.user.id) {
-      creatorFilter = { creatorId: req.user.id, userId: req.user.id, email: req.user.email };
-    } else if (req.query.creatorId) {
-      creatorFilter = { creatorId: req.query.creatorId, userId: req.query.creatorId };
+// POST /api/forms/upload - Upload an attached document/file (validated)
+router.post('/upload', (req, res) => {
+  upload.single('file')(req, res, (uploadErr) => {
+    if (uploadErr) {
+      return res.status(400).json({ error: uploadErr.message || 'Invalid file upload.' });
     }
+    try {
+      if (!req.file) {
+        return res.status(400).json({ error: 'No file provided for upload.' });
+      }
+      const fileUrl = `/uploads/${req.file.filename}`;
+      return res.json({
+        success: true,
+        fileName: req.file.originalname,
+        fileSize: req.file.size,
+        fileType: req.file.mimetype,
+        fileUrl,
+        storedName: req.file.filename
+      });
+    } catch (err) {
+      console.error('[Upload] Error:', err);
+      return res.status(500).json({ error: 'File upload failed.' });
+    }
+  });
+});
+
+// GET /api/forms - List forms belonging to the authenticated user (strict auth, anti-IDOR)
+router.get('/', authenticate, async (req, res) => {
+  try {
+    const creatorFilter = { creatorId: req.user.id, userId: req.user.id, email: req.user.email };
     const forms = await db.getAllForms(creatorFilter);
     // Return summary data for forms list
     const formSummaries = await Promise.all(
@@ -129,6 +198,29 @@ router.post('/google-addon/sync', optionalAuth, async (req, res) => {
         (publishedUrl && f.googleFormConfig?.publishedUrl === publishedUrl)
     );
 
+    // If updating an existing synced form, verify ownership or matching per-form addon secret
+    if (existingForm) {
+      const expectedSecret = existingForm.googleFormConfig?.addonSyncSecret || '';
+      const providedSecret = typeof req.headers['x-addon-secret'] === 'string'
+        ? req.headers['x-addon-secret'].trim()
+        : '';
+      const hasValidSecret = Boolean(expectedSecret && providedSecret && timingSafeEqualStr(providedSecret, expectedSecret));
+      const isAuthenticatedOwner = Boolean(
+        req.user && (
+          req.user.role === 'admin' ||
+          (existingForm.creatorId && existingForm.creatorId === req.user.id) ||
+          (existingForm.creatorEmail && req.user.email && existingForm.creatorEmail.toLowerCase() === req.user.email.toLowerCase())
+        )
+      );
+      if (!hasValidSecret && !isAuthenticatedOwner) {
+        return res.status(403).json({
+          error: 'Access denied. Valid add-on sync secret or form owner authentication is required to update this form.'
+        });
+      }
+    }
+
+    const addonSyncSecret = existingForm?.googleFormConfig?.addonSyncSecret || crypto.randomBytes(32).toString('hex');
+
     // Enrich questions with Google Form entry.<id> mappings if publishedUrl is provided
     const { questions: enrichedQuestions, formResponseUrl } =
       await googleFormsIntegrationService.enrichAddonQuestionsWithEntryIds(publishedUrl, questions);
@@ -170,6 +262,7 @@ router.post('/google-addon/sync', optionalAuth, async (req, res) => {
         editUrl: editUrl || existingForm?.googleFormConfig?.editUrl || null,
         formResponseUrl: formResponseUrl || existingForm?.googleFormConfig?.formResponseUrl || null,
         syncedResponseIds: existingForm?.googleFormConfig?.syncedResponseIds || [],
+        addonSyncSecret,
         lastSyncedAt: new Date().toISOString()
       },
       theme: existingForm?.theme || {
@@ -211,7 +304,8 @@ router.post('/google-addon/sync', optionalAuth, async (req, res) => {
     return res.status(existingForm ? 200 : 201).json({
       success: true,
       isUpdate: Boolean(existingForm),
-      form: saved,
+      form: sanitizeFormForClient(saved),
+      addonSyncSecret,
       responderPath: `/#form/${saved.id}`,
       shortPath: `/s/${saved.customSlug}`
     });
@@ -290,9 +384,9 @@ router.post('/google-addon/import-url', authenticate, async (req, res) => {
 });
 
 // GET /api/forms/:id/google-addon/status - Status & voice stats for the Google Forms Add-on sidebar
-router.get('/:id/google-addon/status', async (req, res) => {
+router.get('/:id/google-addon/status', optionalAuth, requireAddonOrFormAccess('viewer'), async (req, res) => {
   try {
-    const form = await db.getFormById(req.params.id);
+    const form = req.form || (await db.getFormById(req.params.id));
     if (!form) {
       return res.status(404).json({ error: 'Form not found.' });
     }
@@ -329,9 +423,9 @@ router.get('/:id/google-addon/status', async (req, res) => {
 });
 
 // GET /api/forms/:id/google-addon/unsynced-responses - Fetch unsynced responses for native FormApp insertion
-router.get('/:id/google-addon/unsynced-responses', async (req, res) => {
+router.get('/:id/google-addon/unsynced-responses', optionalAuth, requireAddonOrFormAccess('viewer'), async (req, res) => {
   try {
-    const form = await db.getFormById(req.params.id);
+    const form = req.form || (await db.getFormById(req.params.id));
     if (!form) {
       return res.status(404).json({ error: 'Form not found.' });
     }
@@ -372,9 +466,9 @@ router.get('/:id/google-addon/unsynced-responses', async (req, res) => {
 });
 
 // POST /api/forms/:id/google-addon/mark-synced - Mark response IDs as synced to Google Form
-router.post('/:id/google-addon/mark-synced', async (req, res) => {
+router.post('/:id/google-addon/mark-synced', optionalAuth, requireAddonOrFormAccess('editor'), async (req, res) => {
   try {
-    const form = await db.getFormById(req.params.id);
+    const form = req.form || (await db.getFormById(req.params.id));
     if (!form) {
       return res.status(404).json({ error: 'Form not found.' });
     }
@@ -398,8 +492,8 @@ router.post('/:id/google-addon/mark-synced', async (req, res) => {
   }
 });
 
-// POST /api/forms - Create a new form
-router.post('/', optionalAuth, async (req, res) => {
+// POST /api/forms - Create a new form (requires authentication so every form has a verified owner)
+router.post('/', authenticate, async (req, res) => {
   try {
     const formId = uuidv4();
     const cleanTitleSlug = req.body.title
@@ -500,7 +594,7 @@ router.get('/by-slug/:slug', optionalAuth, async (req, res) => {
         questions: []
       });
     }
-    res.json(form);
+    res.json(sanitizeFormForClient(form));
   } catch (err) {
     console.error('[Form GET by-slug] Error:', err);
     res.status(500).json({ error: 'Failed to retrieve form.' });
@@ -636,8 +730,8 @@ router.post('/:id/publish', authenticate, requireFormAccess('editor'), async (re
   }
 });
 
-// GET /api/forms/check-user - Real-time lookup to verify if an email has a registered VoxForm account
-router.get('/check-user', optionalAuth, async (req, res) => {
+// GET /api/forms/check-user - Real-time lookup to verify if an email has a registered VoxForm account (authenticated only)
+router.get('/check-user', authenticate, async (req, res) => {
   try {
     const { email } = req.query;
     if (!email || !email.trim()) {
@@ -692,36 +786,55 @@ router.get('/:id', optionalAuth, async (req, res) => {
         questions: []
       });
     }
-    res.json(form);
+    res.json(sanitizeFormForClient(form));
   } catch (err) {
     console.error('[Form GET :id] Error:', err);
     res.status(500).json({ error: 'Failed to retrieve form.' });
   }
 });
 
-// PUT /api/forms/:id - Update form (autosave & manual save - requires editor role or owner)
-router.put('/:id', optionalAuth, requireFormAccess('editor'), async (req, res) => {
+// PUT /api/forms/:id - Update form (strict authentication, editor role, explicit field allowlist)
+router.put('/:id', authenticate, requireFormAccess('editor'), async (req, res) => {
   try {
     const existing = req.form || (await db.getFormById(req.params.id));
     if (!existing) {
       return res.status(404).json({ error: 'Form not found.' });
     }
 
+    // Explicitly allowlist editable fields (prevents mass-assignment of ownership or sync secrets)
+    const allowedFields = [
+      'title',
+      'description',
+      'questions',
+      'theme',
+      'settings',
+      'isStarred',
+      'isPublished',
+      'status',
+      'customSlug'
+    ];
+    const sanitizedPatch = {};
+    for (const field of allowedFields) {
+      if (req.body[field] !== undefined) {
+        sanitizedPatch[field] = req.body[field];
+      }
+    }
+
     const updated = {
       ...existing,
-      ...req.body,
+      ...sanitizedPatch,
       id: req.params.id,
-      creatorId: existing.creatorId || (req.user ? req.user.id : (req.body.creatorId || null)),
-      creatorName: existing.creatorName || (req.user ? req.user.name : (req.body.creatorName || null)),
-      creatorEmail: existing.creatorEmail || (req.user ? req.user.email : (req.body.creatorEmail || null)),
-      collaborators: req.userFormRole === 'owner' && req.body.collaborators !== undefined
+      creatorId: existing.creatorId,
+      creatorName: existing.creatorName,
+      creatorEmail: existing.creatorEmail,
+      collaborators: req.userFormRole === 'owner' && Array.isArray(req.body.collaborators)
         ? req.body.collaborators
         : (existing.collaborators || []),
       updatedAt: new Date().toISOString()
     };
 
     const saved = await db.saveForm(updated);
-    res.json(saved);
+    res.json(sanitizeFormForClient(saved));
   } catch (err) {
     console.error('[Form PUT :id] Error:', err);
     res.status(500).json({ error: 'Failed to update form.' });

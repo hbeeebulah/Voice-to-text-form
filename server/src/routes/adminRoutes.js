@@ -2,30 +2,19 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db');
 const { optionalAuth } = require('../middleware/auth');
+const { verifyAdminAccess, timingSafeEqualStr } = require('../middleware/security');
 
-const ADMIN_SECRET_KEY = process.env.ADMIN_ANALYTICS_KEY || 'vox-owner-secret-2026';
+// GET /api/admin/verify-key - Check if a key is valid (header-only, constant-time)
+router.get('/verify-key', optionalAuth, (req, res) => {
+  const configuredKey = process.env.ADMIN_ANALYTICS_KEY || '';
+  const providedKey = typeof req.headers['x-admin-key'] === 'string'
+    ? req.headers['x-admin-key'].trim()
+    : '';
 
-// Middleware to verify secret admin access key or admin user
-function verifyAdminAccess(req, res, next) {
-  const providedKey = req.headers['x-admin-key'] || req.query.key;
-  if (providedKey && providedKey === ADMIN_SECRET_KEY) {
-    return next();
-  }
-
-  // Also allow if user is authenticated and has admin role
-  if (req.user && req.user.role === 'admin') {
-    return next();
-  }
-
-  return res.status(403).json({
-    error: 'Access denied. A valid secret admin key is required to access this analytics dashboard.'
-  });
-}
-
-// GET /api/admin/verify-key - Check if a key is valid
-router.get('/verify-key', (req, res) => {
-  const providedKey = req.headers['x-admin-key'] || req.query.key;
-  if (providedKey && providedKey === ADMIN_SECRET_KEY) {
+  if (
+    (configuredKey && providedKey && timingSafeEqualStr(providedKey, configuredKey)) ||
+    (req.user && req.user.role === 'admin')
+  ) {
     return res.json({ valid: true });
   }
   return res.status(403).json({ valid: false, error: 'Invalid secret key.' });

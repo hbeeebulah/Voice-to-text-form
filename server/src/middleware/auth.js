@@ -1,7 +1,17 @@
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const db = require('../db');
 
-const JWT_SECRET = process.env.JWT_SECRET || 'voxform-secret-key-2026-super-secure';
+const JWT_SECRET = (() => {
+  if (process.env.JWT_SECRET && process.env.JWT_SECRET.trim().length >= 32) {
+    return process.env.JWT_SECRET.trim();
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('FATAL: JWT_SECRET environment variable must be set (minimum 32 characters) in production.');
+  }
+  console.warn('[Security] JWT_SECRET not set in environment; using ephemeral random development secret.');
+  return crypto.randomBytes(48).toString('hex');
+})();
 
 // Middleware for routes requiring authentication
 async function authenticate(req, res, next) {
@@ -10,8 +20,6 @@ async function authenticate(req, res, next) {
     const authHeader = req.headers.authorization;
     if (authHeader && authHeader.startsWith('Bearer ')) {
       token = authHeader.split(' ')[1];
-    } else if (req.query && req.query.token) {
-      token = req.query.token;
     }
 
     if (!token) {
@@ -36,15 +44,13 @@ async function authenticate(req, res, next) {
   }
 }
 
-// Middleware for routes where auth is optional (e.g. form creation/listing)
+// Middleware for routes where auth is optional (e.g. public form view)
 async function optionalAuth(req, res, next) {
   try {
     let token = null;
     const authHeader = req.headers.authorization;
     if (authHeader && authHeader.startsWith('Bearer ')) {
       token = authHeader.split(' ')[1];
-    } else if (req.query && req.query.token) {
-      token = req.query.token;
     }
 
     if (token) {
@@ -78,12 +84,6 @@ function requireFormAccess(requiredRole = 'viewer') {
 
       req.form = form;
 
-      // If form is unowned (created without a creator account), allow full editing/viewing access
-      if (!form.creatorId && !form.creatorEmail) {
-        req.userFormRole = 'owner';
-        return next();
-      }
-
       if (!req.user || !req.user.id) {
         return res.status(401).json({ error: 'Authentication required to access this form.' });
       }
@@ -96,8 +96,7 @@ function requireFormAccess(requiredRole = 'viewer') {
 
       // Check if user is the form owner / creator
       const isOwner = (form.creatorId && form.creatorId === req.user.id) ||
-                      (form.creatorEmail && form.creatorEmail.toLowerCase() === (req.user.email || '').toLowerCase()) ||
-                      (!form.creatorId);
+                      (form.creatorEmail && req.user.email && form.creatorEmail.toLowerCase() === req.user.email.toLowerCase());
 
       if (isOwner) {
         req.userFormRole = 'owner';

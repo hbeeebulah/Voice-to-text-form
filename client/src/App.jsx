@@ -211,7 +211,7 @@ export default function App() {
         setUser(currentUser);
         fetchForms(currentUser.id).then(setForms).catch(() => {});
       } else {
-        fetchForms().then(setForms).catch(() => {});
+        setForms([]);
       }
     } catch (err) {
       console.warn('Background initialization notice:', err);

@@ -10,6 +10,10 @@ node_modules/
 !.env.example
 !**/.env.example
 
+# Local runtime data & user file uploads (never commit private user data or CVs)
+server/data/
+server/uploads/
+
 # Production build outputs
 dist/
 build/

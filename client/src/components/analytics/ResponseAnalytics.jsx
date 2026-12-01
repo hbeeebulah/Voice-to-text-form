@@ -19,8 +19,7 @@ import {
 import {
   fetchAnalytics,
   fetchResponses,
-  getExportCsvUrl,
-  getExportJsonUrl
+  downloadFormExport
 } from '../../services/api';
 
 function formatFileSize(bytes) {
@@ -122,23 +121,23 @@ export default function ResponseAnalytics({
 
           {/* Export CSV / JSON & Preview */}
           <div className="flex items-center gap-2 flex-wrap">
-            <a
-              href={getExportCsvUrl(form.id)}
-              download
+            <button
+              type="button"
+              onClick={() => downloadFormExport(form.id, 'csv', form.title).catch(err => alert(err.message))}
               className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-surface-container hover:bg-surface-container-high text-on-surface text-xs font-semibold border border-outline-variant/30 transition-all cursor-pointer"
             >
               <Download className="w-3.5 h-3.5 text-on-surface-variant" />
               <span>Export CSV</span>
-            </a>
+            </button>
 
-            <a
-              href={getExportJsonUrl(form.id)}
-              download
+            <button
+              type="button"
+              onClick={() => downloadFormExport(form.id, 'json', form.title).catch(err => alert(err.message))}
               className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-surface-container hover:bg-surface-container-high text-on-surface text-xs font-semibold border border-outline-variant/30 transition-all cursor-pointer"
             >
               <Download className="w-3.5 h-3.5 text-on-surface-variant" />
               <span>Export JSON</span>
-            </a>
+            </button>
 
             {onOpenResponderPreview && (
               <button

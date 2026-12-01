@@ -4,7 +4,8 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { v4: uuidv4 } = require('uuid');
 const db = require('../db');
-const { authenticate, JWT_SECRET } = require('../middleware/auth');
+const { authenticate, optionalAuth, JWT_SECRET } = require('../middleware/auth');
+const { verifyAdminAccess } = require('../middleware/security');
 
 // Helper to issue JWT
 function createToken(user) {
@@ -34,8 +35,8 @@ router.post('/register', async (req, res) => {
     if (!email || !email.trim()) {
       return res.status(400).json({ error: 'Email address is required.' });
     }
-    if (!password || password.length < 6) {
-      return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
+    if (!password || typeof password !== 'string' || password.length < 8) {
+      return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
     }
 
     const cleanEmail = email.trim().toLowerCase();
@@ -90,22 +91,13 @@ router.post('/login', async (req, res) => {
     const cleanEmail = email.trim().toLowerCase();
     const user = await db.getUserByEmail(cleanEmail);
 
-    if (!user) {
-      return res.status(401).json({ error: 'No account found with this email. Please check or sign up.' });
-    }
-
-    if (!user.passwordHash) {
-      if (user.provider === 'google') {
-        return res.status(400).json({
-          error: 'This account was created with Google Sign-In. Please click "Continue with Google".'
-        });
-      }
-      return res.status(401).json({ error: 'Invalid authentication credentials.' });
+    if (!user || !user.passwordHash) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
     }
 
     const isMatch = await bcrypt.compare(password, user.passwordHash);
     if (!isMatch) {
-      return res.status(401).json({ error: 'Incorrect password. Please try again.' });
+      return res.status(401).json({ error: 'Invalid email or password.' });
     }
 
     const token = createToken(user);
@@ -152,6 +144,25 @@ router.post('/google', async (req, res) => {
       if (!isEmailVerified || !payload.email) {
         return res.status(401).json({
           error: 'Google email address is not verified by Google.'
+        });
+      }
+
+      // Strictly verify token issuer and audience (prevents confused-deputy token replay)
+      const validIssuers = ['accounts.google.com', 'https://accounts.google.com'];
+      if (payload.iss && !validIssuers.includes(payload.iss)) {
+        return res.status(401).json({ error: 'Invalid Google token issuer.' });
+      }
+
+      const settings = await db.getSettings().catch(() => ({}));
+      const expectedClientId = (settings.googleClientId || process.env.GOOGLE_CLIENT_ID || '').trim();
+      if (!expectedClientId) {
+        return res.status(503).json({
+          error: 'Google Sign-In is not configured on this server.'
+        });
+      }
+      if (payload.aud !== expectedClientId) {
+        return res.status(401).json({
+          error: 'Google ID token audience mismatch.'
         });
       }
 
@@ -216,8 +227,11 @@ router.post('/google', async (req, res) => {
   }
 });
 
-// POST /api/auth/demo-login - 1-Click Login for immediate preview / testing
+// POST /api/auth/demo-login - 1-Click Login for local development preview only
 router.post('/demo-login', async (req, res) => {
+  if (process.env.NODE_ENV === 'production' && process.env.ENABLE_DEMO_LOGIN !== 'true') {
+    return res.status(403).json({ error: 'Demo login is disabled in production.' });
+  }
   try {
     let demoUser = await db.getUserByEmail('creator@voxform.ai');
     if (!demoUser) {
@@ -294,8 +308,8 @@ router.get('/config', async (req, res) => {
   }
 });
 
-// POST /api/auth/config - Update Google Client ID in runtime settings
-router.post('/config', async (req, res) => {
+// POST /api/auth/config - Update Google Client ID in runtime settings (admin only)
+router.post('/config', optionalAuth, verifyAdminAccess, async (req, res) => {
   try {
     const { googleClientId } = req.body;
     const settings = await db.updateSettings({

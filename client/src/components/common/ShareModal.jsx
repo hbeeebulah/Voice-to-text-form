@@ -312,10 +312,21 @@ export default function ShareModal({
     document.body.removeChild(a);
   };
 
+  const escapeHtml = (str) =>
+    String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+
   const handlePrintQr = () => {
-    if (!qrDataUrl) return;
+    if (!qrDataUrl || !String(qrDataUrl).startsWith('data:image/')) return;
     const activeUrl = qrTarget === 'short' ? shortUrl : canonicalUrl;
-    const printWindow = window.open('', '_blank');
+    const safeTitle = escapeHtml(formTitle);
+    const safeUrl = escapeHtml(activeUrl);
+    const safeQrUrl = escapeHtml(qrDataUrl);
+    const printWindow = window.open('', '_blank', 'noopener,noreferrer');
     if (!printWindow) {
       alert('Please allow popups to print the QR code.');
       return;
@@ -325,7 +336,7 @@ export default function ShareModal({
       <!DOCTYPE html>
       <html>
         <head>
-          <title>Scan to Respond - ${formTitle}</title>
+          <title>Scan to Respond - ${safeTitle}</title>
           <style>
             body {
               font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -391,15 +402,15 @@ export default function ShareModal({
         </head>
         <body>
           <div class="card">
-            <h1>${formTitle}</h1>
+            <h1>${safeTitle}</h1>
             <p>Scan with your smartphone camera to dictate or write your response instantly.</p>
             <div class="qr-wrapper">
-              <img src="${qrDataUrl}" alt="Form QR Code" />
+              <img src="${safeQrUrl}" alt="Form QR Code" />
             </div>
             <div>
               <span class="badge">🎙️ Voice Dictation Enabled</span>
             </div>
-            <div class="url">${activeUrl}</div>
+            <div class="url">${safeUrl}</div>
           </div>
           <script>
             window.onload = function() {

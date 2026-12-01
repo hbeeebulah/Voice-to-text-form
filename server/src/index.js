@@ -9,23 +9,78 @@ const transcribeRoutes = require('./routes/transcribeRoutes');
 const authRoutes = require('./routes/authRoutes');
 const adminRoutes = require('./routes/adminRoutes');
 const voiceAiService = require('./services/voiceAiService');
+const { securityHeaders, createRateLimiter } = require('./middleware/security');
 const db = require('./db');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-// Enable CORS for client (Vite dev server usually runs on 5173 or 3000)
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+
+// Apply HTTP security headers across all responses
+app.use(securityHeaders);
+
+// Strict CORS origin allowlist (local dev, configured production origins, browser extensions)
+const configuredOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map(o => o.trim())
+  .filter(Boolean);
+
+const defaultAllowedOrigins = [
+  'http://localhost:5000',
+  'http://localhost:5173',
+  'http://localhost:3000',
+  'http://127.0.0.1:5000',
+  'http://127.0.0.1:5173',
+  'https://voice-to-text-form.onrender.com'
+];
+
+const allowedOriginsSet = new Set([...defaultAllowedOrigins, ...configuredOrigins]);
+
 app.use(cors({
-  origin: '*',
+  origin: (origin, callback) => {
+    // Allow same-origin / server-to-server / curl requests (no Origin header)
+    if (!origin) return callback(null, true);
+    if (allowedOriginsSet.has(origin)) return callback(null, true);
+    // Allow installed VoxForm Chrome / Firefox extensions
+    if (origin.startsWith('chrome-extension://') || origin.startsWith('moz-extension://')) {
+      return callback(null, true);
+    }
+    return callback(new Error('Origin not allowed by CORS policy.'));
+  },
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization']
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-admin-key', 'x-addon-secret', 'x-voice-ai-key', 'x-gemini-api-key']
 }));
 
-// Increase JSON body payload size limit to accommodate base64 audio recordings
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+// Apply a larger body parser strictly for /api/transcribe audio payloads, and keep global JSON small (2 MB)
+app.use('/api/transcribe', express.json({ limit: '15mb' }));
+app.use(express.json({ limit: '2mb' }));
+app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
-// Request logging middleware
+// Rate limiters for sensitive / high-cost endpoints
+const authLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  message: 'Too many authentication attempts. Please wait 15 minutes and try again.'
+});
+const adminLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 25,
+  message: 'Too many admin requests. Please try again later.'
+});
+const transcribeLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  message: 'Voice transcription rate limit exceeded. Please wait a few minutes and try again.'
+});
+const uploadLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  message: 'File upload rate limit exceeded. Please wait before uploading more files.'
+});
+
+// Request logging middleware (never logs query strings to prevent accidental secret leakage)
 app.use((req, res, next) => {
   if (req.path !== '/api/health') {
     console.log(`[API] ${req.method} ${req.path}`);
@@ -57,18 +112,26 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-// API Routes
-app.use('/api/auth', authRoutes);
+// API Routes with targeted rate limiting
+app.use('/api/auth', authLimiter, authRoutes);
+app.use('/api/forms/upload', uploadLimiter);
 app.use('/api/forms', formRoutes);
-app.use('/api/transcribe', transcribeRoutes);
-app.use('/api/admin', adminRoutes);
+app.use('/api/transcribe', transcribeLimiter, transcribeRoutes);
+app.use('/api/admin', adminLimiter, adminRoutes);
 
-// Static uploads storage for document attachments
+// Static uploads storage hardened against Stored XSS (forces download + sandbox CSP + nosniff)
 const uploadsPath = path.join(__dirname, '../uploads');
 if (!fs.existsSync(uploadsPath)) {
   fs.mkdirSync(uploadsPath, { recursive: true });
 }
-app.use('/uploads', express.static(uploadsPath));
+app.use('/uploads', express.static(uploadsPath, {
+  dotfiles: 'deny',
+  setHeaders: (res) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Content-Disposition', 'attachment');
+  }
+}));
 
 // Serve static frontend assets if built with optimized caching
 const clientDistPath = path.join(__dirname, '../../client/dist');
@@ -93,11 +156,17 @@ app.use((req, res, next) => {
   next();
 });
 
-// Error handling middleware
+// Error handling middleware (avoid leaking internal stack details in production)
 app.use((err, req, res, next) => {
   console.error('[Unhandled Server Error]', err);
-  res.status(err.status || 500).json({
-    error: err.message || 'Internal Server Error'
+  if (err && err.message === 'Origin not allowed by CORS policy.') {
+    return res.status(403).json({ error: 'Cross-origin request blocked.' });
+  }
+  const status = err.status || 500;
+  res.status(status).json({
+    error: status >= 500 && process.env.NODE_ENV === 'production'
+      ? 'Internal Server Error'
+      : (err.message || 'Internal Server Error')
   });
 });
 

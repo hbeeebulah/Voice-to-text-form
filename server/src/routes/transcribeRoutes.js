@@ -1,14 +1,22 @@
 const express = require('express');
 const router = express.Router();
 const voiceAiService = require('../services/voiceAiService');
+const { optionalAuth } = require('../middleware/auth');
+const { verifyAdminAccess } = require('../middleware/security');
+
+const MAX_AUDIO_BASE64_LENGTH = 14 * 1024 * 1024; // ~10MB decoded audio cap
 
 // POST /api/transcribe
-router.post('/', async (req, res) => {
+router.post('/', optionalAuth, async (req, res) => {
   try {
     const { audioBase64, mimeType, questionTitle, questionDescription, fieldType, existingText, recognizedText } = req.body;
 
     if (!audioBase64 && !recognizedText) {
       return res.status(400).json({ error: 'audioBase64 or recognizedText is required in request body.' });
+    }
+
+    if (typeof audioBase64 === 'string' && audioBase64.length > MAX_AUDIO_BASE64_LENGTH) {
+      return res.status(413).json({ error: 'Audio recording exceeds the maximum allowed size (10 MB).' });
     }
 
     const userApiKey = req.headers['x-voice-ai-key'] || req.headers['x-gemini-api-key'] || req.body.apiKey || '';
@@ -40,8 +48,8 @@ router.post('/', async (req, res) => {
   }
 });
 
-// POST /api/transcribe/set-key - Set or update Voice AI key dynamically
-router.post('/set-key', (req, res) => {
+// POST /api/transcribe/set-key - Set or update Voice AI key dynamically (admin only)
+router.post('/set-key', optionalAuth, verifyAdminAccess, (req, res) => {
   const { apiKey } = req.body;
   if (!apiKey || typeof apiKey !== 'string' || apiKey.trim().length < 6) {
     return res.status(400).json({ error: 'Valid API key is required.' });
